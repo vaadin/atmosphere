@@ -120,6 +120,7 @@ public class DefaultBroadcaster implements Broadcaster {
     protected boolean sharedListeners;
     protected boolean candidateForPoolable;
     protected final String usingTokenIdForAttribute = UUID.randomUUID().toString();
+    private static final ThreadLocal<Runnable> cacheLostMessageAction = new ThreadLocal<>();
 
     public DefaultBroadcaster() {
     }
@@ -867,7 +868,14 @@ public class DefaultBroadcaster implements Broadcaster {
                 if (willBeResumed && !r.atmosphereResourceEventListener().isEmpty()) {
                     listeners.addAll(r.atmosphereResourceEventListener());
                 }
-                prepareInvokeOnStateChange(r, event);
+                // token is destroyed before an asynchronous write can fail, so keep a copy
+                AsyncWriteToken lost = new AsyncWriteToken(r, token.msg, token.future, token.originalMessage, token.count);
+                cacheLostMessageAction.set(once(() -> cacheLostMessage(r, lost, true)));
+                try {
+                    prepareInvokeOnStateChange(r, event);
+                } finally {
+                    cacheLostMessageAction.remove();
+                }
             } catch (Throwable t) {
                 logger.debug("Invalid AtmosphereResource state {}. The connection has been remotely" +
                         " closed and message {} will be added to the configured BroadcasterCache for later retrieval", r.uuid(), event.getMessage());
@@ -915,6 +923,30 @@ public class DefaultBroadcaster implements Broadcaster {
             }
             token.destroy();
         }
+    }
+
+    /**
+     * Returns an action that puts the message the current thread is delivering back into the {@link BroadcasterCache}.
+     * <p>
+     * An {@link AsyncIOWriter} that learns about a failed write only after the write call has returned, like an
+     * asynchronous WebSocket send, runs this action when the write fails. The action caches the message as it was
+     * broadcast, before {@link BroadcastFilter}s and {@link AsyncIOInterceptor}s transformed it, so a replay from the
+     * cache transforms it only once. The action caches the message at most once, however often it runs.
+     *
+     * @return the action, or {@code null} if the current thread is not delivering a message of a
+     * {@link DefaultBroadcaster}
+     */
+    public static Runnable cacheLostMessageAction() {
+        return cacheLostMessageAction.get();
+    }
+
+    private static Runnable once(Runnable action) {
+        AtomicBoolean done = new AtomicBoolean();
+        return () -> {
+            if (done.compareAndSet(false, true)) {
+                action.run();
+            }
+        };
     }
 
     protected boolean cacheMessageOnIOException(Throwable cause) {
@@ -978,7 +1010,16 @@ public class DefaultBroadcaster implements Broadcaster {
             synchronized (rImpl) {
                 try {
                     rImpl.getRequest().setAttribute(CACHED, "true");
-                    prepareInvokeOnStateChange(r, e);
+                    cacheLostMessageAction.set(once(() -> {
+                        for (Object o : cacheMessages) {
+                            bc.getBroadcasterCache().addToCache(getID(), r.uuid(), new BroadcastMessage(o));
+                        }
+                    }));
+                    try {
+                        prepareInvokeOnStateChange(r, e);
+                    } finally {
+                        cacheLostMessageAction.remove();
+                    }
                 } catch (Throwable t) {
                     // An exception occurred
                     logger.error("Unable to write cached message {} for {}", e.getMessage(), r.uuid());
