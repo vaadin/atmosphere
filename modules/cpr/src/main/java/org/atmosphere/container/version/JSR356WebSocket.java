@@ -69,7 +69,7 @@ public class JSR356WebSocket extends WebSocket {
         try {
             acquired = semaphore.tryAcquire(writeTimeout, TimeUnit.MILLISECONDS);
             if (acquired) {
-                session.getAsyncRemote().sendText(s, new WriteResult(resource(), DefaultBroadcaster.cacheLostMessageAction()));
+                session.getAsyncRemote().sendText(s, new WriteResult(resource(), DefaultBroadcaster.cacheLostMessageAction(resource())));
             } else {
                 throw new IOException("Socket closed");
             }
@@ -95,7 +95,7 @@ public class JSR356WebSocket extends WebSocket {
             if (acquired) {
                 ByteBuffer b = ByteBuffer.wrap(data, offset, length);
                 session.getAsyncRemote().sendBinary(b,
-                        new WriteResult(resource(), DefaultBroadcaster.cacheLostMessageAction()));
+                        new WriteResult(resource(), DefaultBroadcaster.cacheLostMessageAction(resource())));
             } else {
                 throw new IOException("Socket closed");
             }

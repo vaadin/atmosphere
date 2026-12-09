@@ -44,6 +44,7 @@ import jakarta.websocket.SendHandler;
 import jakarta.websocket.SendResult;
 import jakarta.websocket.Session;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -55,7 +56,6 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -82,6 +82,14 @@ public class JSR356WebSocketTest {
                 return true;
             }
         };
+    }
+
+    @AfterMethod
+    public void tearDown() {
+        if (config.getBroadcasterFactory() != null) {
+            config.getBroadcasterFactory().destroy();
+        }
+        ExecutorsFactory.reset(config);
     }
 
     @Test(timeOut = 1000)
@@ -131,17 +139,9 @@ public class JSR356WebSocketTest {
         verify(asyncRemoteEndpoint).sendText(eq("Hello2"), any(SendHandler.class));
     }
 
-    @AfterMethod
-    public void tearDown() {
-        if (config.getBroadcasterFactory() != null) {
-            config.getBroadcasterFactory().destroy();
-        }
-        ExecutorsFactory.reset(config);
-    }
-
     @Test(timeOut = 5000)
     public void failed_write_of_a_broadcast_caches_the_broadcast_message_once() throws Exception {
-        mockWriteResult(new SendResult(new RuntimeException("Fails")));
+        failSends();
         BroadcasterCache cache = mock(BroadcasterCache.class);
         Broadcaster broadcaster = broadcasterWritingTwiceToWebSocket(cache);
         AtmosphereResource resource = addResource(broadcaster);
@@ -149,38 +149,47 @@ public class JSR356WebSocketTest {
         broadcaster.broadcast("Hello", resource).get();
 
         verify(asyncRemoteEndpoint, times(2)).sendText(eq("15|filtered(Hello)"), any(SendHandler.class));
-        // Once before the delivery, as for every broadcast, and once when the send fails
+        // Once before the delivery, as for every broadcast, and once for the failed sends
+        assertEquals(cachedMessages(cache, broadcaster, resource, 2), Arrays.asList("Hello", "Hello"));
+    }
+
+    @Test(timeOut = 5000)
+    public void failed_binary_write_of_a_broadcast_caches_the_broadcast_message_once() throws Exception {
+        failSends();
+        webSocket.binaryWrite(true);
+        BroadcasterCache cache = mock(BroadcasterCache.class);
+        Broadcaster broadcaster = broadcasterWritingTwiceToWebSocket(cache);
+        AtmosphereResource resource = addResource(broadcaster);
+
+        broadcaster.broadcast("Hello", resource).get();
+
+        verify(asyncRemoteEndpoint, times(2)).sendBinary(
+                eq(ByteBuffer.wrap("15|filtered(Hello)".getBytes(StandardCharsets.UTF_8))), any(SendHandler.class));
         assertEquals(cachedMessages(cache, broadcaster, resource, 2), Arrays.asList("Hello", "Hello"));
     }
 
     @Test(timeOut = 5000)
     public void failed_write_of_a_cached_message_caches_it_again_once() throws Exception {
-        mockWriteResult(new SendResult(new RuntimeException("Fails")));
+        failSends();
         BroadcasterCache cache = mock(BroadcasterCache.class);
         Broadcaster broadcaster = broadcasterWritingTwiceToWebSocket(cache);
         when(cache.retrieveFromCache(eq(broadcaster.getID()), eq("uuid"))).thenReturn(new ArrayList<>(Arrays.asList("Hello")));
 
         AtmosphereResource resource = addResource(broadcaster);
 
-        verify(asyncRemoteEndpoint, timeout(2000).times(2)).sendText(eq("15|filtered(Hello)"), any(SendHandler.class));
+        verify(asyncRemoteEndpoint, times(2)).sendText(eq("15|filtered(Hello)"), any(SendHandler.class));
         assertEquals(cachedMessages(cache, broadcaster, resource, 1), Arrays.asList("Hello"));
     }
 
     @Test(timeOut = 1000)
     public void failed_write_outside_a_broadcast_is_not_cached() throws Exception {
-        mockWriteResult(new SendResult(new RuntimeException("Fails")));
+        failSends();
         BroadcasterCache cache = mock(BroadcasterCache.class);
-        Broadcaster broadcaster = broadcasterWritingTwiceToWebSocket(cache);
-        webSocket.resource(addResource(broadcaster));
-        SendHandler[] handler = new SendHandler[1];
-        doAnswer(invocation -> {
-            handler[0] = invocation.getArgument(1);
-            return null;
-        }).when(asyncRemoteEndpoint).sendText(anyString(), any(SendHandler.class));
+        addResource(broadcasterWritingTwiceToWebSocket(cache));
 
         webSocket.write("Hello");
-        handler[0].onResult(new SendResult(new RuntimeException("Fails")));
 
+        verify(asyncRemoteEndpoint).sendText(eq("Hello"), any(SendHandler.class));
         verify(cache, never()).addToCache(anyString(), anyString(), any(BroadcastMessage.class));
     }
 
@@ -244,12 +253,24 @@ public class JSR356WebSocketTest {
 
     private List<Object> cachedMessages(BroadcasterCache cache, Broadcaster broadcaster, AtmosphereResource resource, int count) {
         ArgumentCaptor<BroadcastMessage> message = ArgumentCaptor.forClass(BroadcastMessage.class);
-        verify(cache, timeout(2000).times(count)).addToCache(eq(broadcaster.getID()), eq(resource.uuid()), message.capture());
+        verify(cache, times(count)).addToCache(eq(broadcaster.getID()), eq(resource.uuid()), message.capture());
         List<Object> messages = new ArrayList<>();
         for (BroadcastMessage m : message.getAllValues()) {
             messages.add(m.message());
         }
         return messages;
+    }
+
+    /**
+     * Makes every send fail before it returns, so the counts are exact once the write is done.
+     */
+    private void failSends() {
+        Answer<Void> fail = invocation -> {
+            invocation.getArgument(1, SendHandler.class).onResult(new SendResult(new RuntimeException("Fails")));
+            return null;
+        };
+        doAnswer(fail).when(asyncRemoteEndpoint).sendText(anyString(), any(SendHandler.class));
+        doAnswer(fail).when(asyncRemoteEndpoint).sendBinary(any(ByteBuffer.class), any(SendHandler.class));
     }
 
     private void mockWriteResult(final SendResult sendResult) {
