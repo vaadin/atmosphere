@@ -15,11 +15,10 @@
  */
 package org.atmosphere.container.version;
 
-import org.atmosphere.cache.BroadcastMessage;
 import org.atmosphere.cpr.ApplicationConfig;
 import org.atmosphere.cpr.AtmosphereConfig;
 import org.atmosphere.cpr.AtmosphereResource;
-import org.atmosphere.cpr.Broadcaster;
+import org.atmosphere.cpr.DefaultBroadcaster;
 import org.atmosphere.cpr.WebSocketProcessorFactory;
 import org.atmosphere.websocket.WebSocket;
 import org.slf4j.Logger;
@@ -70,7 +69,7 @@ public class JSR356WebSocket extends WebSocket {
         try {
             acquired = semaphore.tryAcquire(writeTimeout, TimeUnit.MILLISECONDS);
             if (acquired) {
-                session.getAsyncRemote().sendText(s, new WriteResult(resource(), s));
+                session.getAsyncRemote().sendText(s, new WriteResult(resource(), DefaultBroadcaster.cacheLostMessageAction(resource())));
             } else {
                 throw new IOException("Socket closed");
             }
@@ -96,7 +95,7 @@ public class JSR356WebSocket extends WebSocket {
             if (acquired) {
                 ByteBuffer b = ByteBuffer.wrap(data, offset, length);
                 session.getAsyncRemote().sendBinary(b,
-                        new WriteResult(resource(), b.array()));
+                        new WriteResult(resource(), DefaultBroadcaster.cacheLostMessageAction(resource())));
             } else {
                 throw new IOException("Socket closed");
             }
@@ -149,21 +148,20 @@ public class JSR356WebSocket extends WebSocket {
     private final class WriteResult implements SendHandler {
 
         private final AtmosphereResource r;
-        private final Object message;
+        private final Runnable cacheLostMessage;
 
-        private WriteResult(AtmosphereResource r, Object message) {
+        private WriteResult(AtmosphereResource r, Runnable cacheLostMessage) {
             this.r = r;
-            this.message = message;
+            this.cacheLostMessage = cacheLostMessage;
         }
 
         @Override
         public void onResult(SendResult result) {
             semaphore.release();
             if (!result.isOK() || result.getException() != null) {
-                logger.trace("WebSocket {} failed to write {}", r, message);
-                if (r != null) {
-                    Broadcaster b = r.getBroadcaster();
-                    b.getBroadcasterConfig().getBroadcasterCache().addToCache(b.getID(), r.uuid(), new BroadcastMessage(message));
+                logger.trace("WebSocket {} failed to write", r, result.getException());
+                if (cacheLostMessage != null) {
+                    cacheLostMessage.run();
                 }
             }
         }

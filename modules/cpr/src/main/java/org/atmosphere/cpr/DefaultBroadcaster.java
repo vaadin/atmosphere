@@ -120,6 +120,7 @@ public class DefaultBroadcaster implements Broadcaster {
     protected boolean sharedListeners;
     protected boolean candidateForPoolable;
     protected final String usingTokenIdForAttribute = UUID.randomUUID().toString();
+    private static final ThreadLocal<LostMessageAction> lostMessageAction = new ThreadLocal<>();
 
     public DefaultBroadcaster() {
     }
@@ -847,6 +848,9 @@ public class DefaultBroadcaster implements Broadcaster {
         final boolean willBeResumed = Utils.resumableTransport(r.transport());
         List<AtmosphereResourceEventListener> listeners = willBeResumed ? new ArrayList<>() : EMPTY_LISTENERS;
         final AtmosphereRequest request = r.getRequest(false);
+        // token is destroyed before an asynchronous write can fail, so keep a copy
+        final AsyncWriteToken lost = new AsyncWriteToken(r, token.msg, token.future, token.originalMessage, token.count);
+        final Runnable cacheLostMessage = once(() -> cacheLostMessage(r, lost, true));
         try {
 
             event.setMessage(token.msg);
@@ -867,7 +871,13 @@ public class DefaultBroadcaster implements Broadcaster {
                 if (willBeResumed && !r.atmosphereResourceEventListener().isEmpty()) {
                     listeners.addAll(r.atmosphereResourceEventListener());
                 }
-                prepareInvokeOnStateChange(r, event);
+                LostMessageAction previous = lostMessageAction.get();
+                lostMessageAction.set(new LostMessageAction(r.uuid(), cacheLostMessage));
+                try {
+                    prepareInvokeOnStateChange(r, event);
+                } finally {
+                    restore(previous);
+                }
             } catch (Throwable t) {
                 logger.debug("Invalid AtmosphereResource state {}. The connection has been remotely" +
                         " closed and message {} will be added to the configured BroadcasterCache for later retrieval", r.uuid(), event.getMessage());
@@ -904,7 +914,7 @@ public class DefaultBroadcaster implements Broadcaster {
             if (token.future != null) token.future.done();
 
             if (lostCandidate) {
-                cacheLostMessage(r, token, true);
+                cacheLostMessage.run();
             }
 
             try {
@@ -915,6 +925,41 @@ public class DefaultBroadcaster implements Broadcaster {
             }
             token.destroy();
         }
+    }
+
+    /**
+     * Returns an action that puts the message the current thread is delivering to a resource back into the
+     * {@link BroadcasterCache}.
+     * <p>
+     * This is meant for {@link AsyncIOWriter}s, not for application code. Run the action when a write fails after the
+     * write call has returned, as with an asynchronous WebSocket send. The action caches the message as it was
+     * broadcast, before {@link BroadcastFilter}s and {@link AsyncIOInterceptor}s transformed it. A replay from the
+     * cache then transforms it only once. The action caches the message at most once, however often it runs.
+     *
+     * @param r the resource the write is for
+     * @return the action, or {@code null} if the current thread is not delivering a message of a
+     * {@link DefaultBroadcaster} to {@code r}
+     */
+    public static Runnable cacheLostMessageAction(AtmosphereResource r) {
+        LostMessageAction action = lostMessageAction.get();
+        return action != null && r != null && action.uuid.equals(r.uuid()) ? action.action : null;
+    }
+
+    private static void restore(LostMessageAction previous) {
+        if (previous == null) {
+            lostMessageAction.remove();
+        } else {
+            lostMessageAction.set(previous);
+        }
+    }
+
+    private static Runnable once(Runnable action) {
+        AtomicBoolean done = new AtomicBoolean();
+        return () -> {
+            if (done.compareAndSet(false, true)) {
+                action.run();
+            }
+        };
     }
 
     protected boolean cacheMessageOnIOException(Throwable cause) {
@@ -970,6 +1015,11 @@ public class DefaultBroadcaster implements Broadcaster {
 
             List<AtmosphereResourceEventListener> listeners = willBeResumed ? new ArrayList<>() : EMPTY_LISTENERS;
             AtmosphereResourceImpl rImpl = (AtmosphereResourceImpl) r;
+            Runnable cacheLostMessages = once(() -> {
+                for (Object o : cacheMessages) {
+                    bc.getBroadcasterCache().addToCache(getID(), r.uuid(), new BroadcastMessage(o));
+                }
+            });
             if (willBeResumed && !rImpl.atmosphereResourceEventListener().isEmpty()) {
                 listeners.addAll(rImpl.atmosphereResourceEventListener());
             }
@@ -978,14 +1028,18 @@ public class DefaultBroadcaster implements Broadcaster {
             synchronized (rImpl) {
                 try {
                     rImpl.getRequest().setAttribute(CACHED, "true");
-                    prepareInvokeOnStateChange(r, e);
+                    LostMessageAction previous = lostMessageAction.get();
+                    lostMessageAction.set(new LostMessageAction(r.uuid(), cacheLostMessages));
+                    try {
+                        prepareInvokeOnStateChange(r, e);
+                    } finally {
+                        restore(previous);
+                    }
                 } catch (Throwable t) {
                     // An exception occurred
                     logger.error("Unable to write cached message {} for {}", e.getMessage(), r.uuid());
                     logger.error("", t);
-                    for (Object o : cacheMessages) {
-                        bc.getBroadcasterCache().addToCache(getID(), r.uuid(), new BroadcastMessage(o));
-                    }
+                    cacheLostMessages.run();
                     return true;
                 }
 
@@ -1625,6 +1679,17 @@ public class DefaultBroadcaster implements Broadcaster {
         return "\n\tName: " + name +
                 "\n\tAtmosphereResource: " + resources.size() +
                 "\n\tBroadcasterCache " + bc.getBroadcasterCache();
+    }
+
+    private static final class LostMessageAction {
+
+        private final String uuid;
+        private final Runnable action;
+
+        private LostMessageAction(String uuid, Runnable action) {
+            this.uuid = uuid;
+            this.action = action;
+        }
     }
 
     protected final static class AsyncWriteToken {
