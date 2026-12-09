@@ -19,6 +19,7 @@ import org.atmosphere.cache.BroadcastMessage;
 import org.atmosphere.cpr.ApplicationConfig;
 import org.atmosphere.cpr.AtmosphereConfig;
 import org.atmosphere.cpr.AtmosphereResource;
+import org.atmosphere.cpr.AtmosphereResponse;
 import org.atmosphere.cpr.Broadcaster;
 import org.atmosphere.cpr.WebSocketProcessorFactory;
 import org.atmosphere.websocket.WebSocket;
@@ -30,6 +31,7 @@ import jakarta.websocket.SendResult;
 import jakarta.websocket.Session;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -46,8 +48,9 @@ public class JSR356WebSocket extends WebSocket {
     private final Semaphore semaphore = new Semaphore(1, true);// https://issues.apache.org/bugzilla/show_bug.cgi?id=56026
     private final int writeTimeout;
     private final AtomicBoolean closed = new AtomicBoolean();
-    // Passed through a thread local so that subclasses overriding write(String) keep seeing every write
-    private final ThreadLocal<Object> originalMessage = new ThreadLocal<>();
+    // A failed send caches the message as it was before the AsyncIOInterceptors ran,
+    // because a replay from the cache runs them again and would frame it twice.
+    private final ThreadLocal<Object> untransformed = new ThreadLocal<>();
 
     public JSR356WebSocket(Session session, AtmosphereConfig config) {
         super(config);
@@ -112,32 +115,28 @@ public class JSR356WebSocket extends WebSocket {
     }
 
     @Override
-    protected WebSocket write(String data, String original) throws IOException {
-        originalMessage.set(original);
+    public WebSocket write(AtmosphereResponse r, String data) throws IOException {
+        untransformed.set(data);
         try {
-            return write(data);
+            return super.write(r, data);
         } finally {
-            originalMessage.remove();
+            untransformed.remove();
         }
     }
 
     @Override
-    protected WebSocket write(byte[] data, int offset, int length, byte[] original) throws IOException {
-        originalMessage.set(original);
+    public WebSocket write(AtmosphereResponse r, byte[] b, int offset, int length) throws IOException {
+        untransformed.set(b == null ? null : Arrays.copyOfRange(b, offset, offset + length));
         try {
-            return write(data, offset, length);
+            return super.write(r, b, offset, length);
         } finally {
-            originalMessage.remove();
+            untransformed.remove();
         }
     }
 
-    /**
-     * The message to cache if sending {@code sent} fails: the message before the interceptors transformed it, when
-     * this write was started by {@link #write(String, String)} or {@link #write(byte[], int, int, byte[])}.
-     */
     private Object messageToCache(Object sent) {
-        Object original = originalMessage.get();
-        return original != null ? original : sent;
+        Object message = untransformed.get();
+        return message != null ? message : sent;
     }
 
     private void handleError(Throwable e, boolean acquired) throws IOException {

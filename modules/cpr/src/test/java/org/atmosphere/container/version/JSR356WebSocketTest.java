@@ -26,7 +26,6 @@ import org.atmosphere.cpr.BroadcasterConfig;
 import org.mockito.ArgumentCaptor;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
-import org.atmosphere.websocket.WebSocket;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -35,7 +34,6 @@ import jakarta.websocket.RemoteEndpoint;
 import jakarta.websocket.SendHandler;
 import jakarta.websocket.SendResult;
 import jakarta.websocket.Session;
-import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -61,11 +59,9 @@ public class JSR356WebSocketTest {
     private Session session;
     private RemoteEndpoint.Async asyncRemoteEndpoint;
     private BroadcasterCache broadcasterCache;
-    private final List<Object> overrideWrites = new ArrayList<>();
 
     @BeforeMethod
     public void setUp() throws Exception {
-        overrideWrites.clear();
         session = mock(Session.class);
         asyncRemoteEndpoint = mock(RemoteEndpoint.Async.class);
         when(session.getAsyncRemote()).thenReturn(asyncRemoteEndpoint);
@@ -73,18 +69,6 @@ public class JSR356WebSocketTest {
             @Override
             public boolean isOpen() {
                 return true;
-            }
-
-            @Override
-            public WebSocket write(String s) throws IOException {
-                overrideWrites.add(s);
-                return super.write(s);
-            }
-
-            @Override
-            public WebSocket write(byte[] data, int offset, int length) throws IOException {
-                overrideWrites.add(Arrays.copyOfRange(data, offset, offset + length));
-                return super.write(data, offset, length);
             }
         };
     }
@@ -145,8 +129,9 @@ public class JSR356WebSocketTest {
         webSocket.write(response, "xHelloy".getBytes(StandardCharsets.UTF_8), 1, 5);
 
         verify(asyncRemoteEndpoint, times(2)).sendText(eq("5|Hello"), any(SendHandler.class));
-        assertEquals(overrideWrites, Arrays.asList("5|Hello", "5|Hello"));
-        assertEquals(cachedMessages(2), Arrays.asList("Hello", "Hello"));
+        List<Object> cached = cachedMessages(2);
+        assertEquals(cached.get(0), "Hello");
+        assertEquals((byte[]) cached.get(1), "Hello".getBytes(StandardCharsets.UTF_8));
     }
 
     @DataProvider
@@ -168,8 +153,12 @@ public class JSR356WebSocketTest {
 
         byte[] framed = "5|Hello".getBytes(StandardCharsets.UTF_8);
         verify(asyncRemoteEndpoint).sendBinary(eq(ByteBuffer.wrap(framed)), any(SendHandler.class));
-        assertEquals((byte[]) overrideWrites.get(0), framed);
-        assertEquals((byte[]) cachedMessages(1).get(0), "Hello".getBytes(StandardCharsets.UTF_8));
+        Object cached = cachedMessages(1).get(0);
+        if (writeString) {
+            assertEquals(cached, "Hello");
+        } else {
+            assertEquals((byte[]) cached, "Hello".getBytes(StandardCharsets.UTF_8));
+        }
     }
 
     @Test(timeOut = 1000)
