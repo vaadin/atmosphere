@@ -126,7 +126,10 @@ public class JSR356WebSocket extends WebSocket {
 
     @Override
     public WebSocket write(AtmosphereResponse r, byte[] b, int offset, int length) throws IOException {
-        untransformed.set(b == null ? null : Arrays.copyOfRange(b, offset, offset + length));
+        // Without interceptors the sent bytes are the original ones, so skip the copy
+        if (b != null && !filters.isEmpty() && r.getStatus() < 400) {
+            untransformed.set(Arrays.copyOfRange(b, offset, offset + length));
+        }
         try {
             return super.write(r, b, offset, length);
         } finally {
